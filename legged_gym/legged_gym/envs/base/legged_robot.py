@@ -454,16 +454,23 @@ class LeggedRobot(BaseTask):
             else hp
         flat = field.flatten(1)
         M = flat.shape[1]
-        srt, _ = flat.sort(dim=1)
-        if torch.is_tensor(hp_env):
-            pos = (1.0 - hp_env) * (M - 1)
-            lo = pos.floor().long().clamp_(0, M - 1)
-            hi = pos.ceil().long().clamp_(0, M - 1)
-            w = (pos - lo.to(pos.dtype)).unsqueeze(1)
-            thr = ((1.0 - w) * srt.gather(1, lo.unsqueeze(1))
-                   + w * srt.gather(1, hi.unsqueeze(1))).view(N, 1, 1)
-        else:
-            thr = torch.quantile(flat, 1.0 - hp, dim=1).view(N, 1, 1)
+        # Cap the sort workspace (480x270 int64 indices plus sort temp can
+        # otherwise OOM the fleet); each environment is an independent row, so
+        # chunking is numerically identical and the pw_low state is untouched.
+        thresholds = []
+        for start in range(0, N, 64):
+            end = min(start + 64, N)
+            srt, _ = flat[start:end].sort(dim=1)
+            if torch.is_tensor(hp_env):
+                pos = (1.0 - hp_env[start:end]) * (M - 1)
+                lo = pos.floor().long().clamp_(0, M - 1)
+                hi = pos.ceil().long().clamp_(0, M - 1)
+                w = (pos - lo.to(pos.dtype)).unsqueeze(1)
+                thresholds.append(((1.0 - w) * srt.gather(1, lo.unsqueeze(1))
+                                   + w * srt.gather(1, hi.unsqueeze(1))))
+            else:
+                thresholds.append(torch.quantile(flat[start:end], 1.0 - hp, dim=1))
+        thr = torch.cat(thresholds).view(N, 1, 1)
         return torch.where(field > thr, torch.full_like(depth, far), depth)
 
     def _bs_advance(self, n):

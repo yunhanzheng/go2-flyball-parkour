@@ -1,7 +1,7 @@
 """STUDENT — depth distillation of `go2_teacher`. Last link of the chain.
 
-    go2_teacher_config.py  Go2TeacherCfg(Go2RoughCfg)
-      -> go2_student_config.py    Go2StudentCfg(Go2TeacherCfg)   <- you are here
+    go2_teacher_dr_config.py  Go2TeacherDRCfg(Go2TeacherCfg)
+      -> go2_student_config.py   Go2StudentCfg(Go2TeacherDRCfg)   <- you are here
 
     python train.py --exptid xxx-student --task go2_student \\
         --resume --resumeid <swimmer teacher> --use_camera --headless --device cuda:0
@@ -13,30 +13,30 @@ teacher schedule expressed as a step count would re-arm from the resume point
 instead of from the teacher's own history.
 """
 
-from legged_gym.envs.go2.go2_teacher_config import (
-    Go2TeacherCfg, Go2TeacherCfgPPO)
+from legged_gym.envs.go2.go2_teacher_dr_config import (
+    Go2TeacherDRCfg, Go2TeacherDRCfgPPO)
 
 
-class Go2StudentCfg(Go2TeacherCfg):
+class Go2StudentCfg(Go2TeacherDRCfg):
 
-    class env(Go2TeacherCfg.env):
+    class env(Go2TeacherDRCfg.env):
         # Highest-impact student knob: this termination kills most approach episodes
         # before the exempted wall goal, because the student cannot see heading in
         # depth. Lateral-deviation termination stays ON.
         terminate_on_yaw_tracking = False
 
-    class commands(Go2TeacherCfg.commands):
+    class commands(Go2TeacherDRCfg.commands):
         # Restated from the teacher: the bimodal {0,1} sampler is gated on a
         # `wococo_stage > 0` proxy, so a config that zeroes the wococo shaping silently
         # falls back to a continuous U[ranges.lin_vel_x] draw. Verify by histogramming
         # `env.commands`, not `max_command_x`.
         wococo_bimodal_cmd_force = True
 
-    class terrain(Go2TeacherCfg.terrain):
+    class terrain(Go2TeacherDRCfg.terrain):
         # Floor raised so every student hurdle is camera-visible; the ceiling
         # reads off the teacher and follows it automatically.
         flyball_single_hurdle_height_range = (
-            0.07, Go2TeacherCfg.terrain.flyball_single_hurdle_height_range[1])
+            0.07, Go2TeacherDRCfg.terrain.flyball_single_hurdle_height_range[1])
 
         # Rows 0-3 are off-distribution for DAgger (the teacher resamples into
         # [4, 9]). Demotion stays on within the band.
@@ -48,10 +48,10 @@ class Go2StudentCfg(Go2TeacherCfg):
         # The teacher keeps main's raw mean (flag absent => off).
         count_graduated_in_mean_level = True
 
-    class rewards(Go2TeacherCfg.rewards):
+    class rewards(Go2TeacherDRCfg.rewards):
         hurdle_clearance_start_armed = True   # teacher arms at iter 4000 of ITS run
 
-    class domain_rand(Go2TeacherCfg.domain_rand):
+    class domain_rand(Go2TeacherDRCfg.domain_rand):
         action_delay_latch_step = 0   # deploy enforces the delay unconditionally
         # Student-only DR semantics; the teacher keeps main's per-env draw and no latch.
         #  * ONE fleet-wide dr_scale (no per-env spread below the ceiling),
@@ -60,7 +60,7 @@ class Go2StudentCfg(Go2TeacherCfg):
         dr_scale_sample_per_env = False
         dr_ramp_monotonic       = True
 
-    class depth(Go2TeacherCfg.depth):
+    class depth(Go2TeacherDRCfg.depth):
         # Exact physical-camera ray cast for the deployment-mirror experiment.
         original = (480, 270)
         # Without these, helpers.py rewrites the terrain mix/grid for the standard parkour set and the resumed teacher faceplants.
@@ -135,11 +135,11 @@ class Go2StudentCfg(Go2TeacherCfg):
         hole_fill_height = 270
 
 
-class Go2StudentCfgPPO(Go2TeacherCfgPPO):
-    class runner(Go2TeacherCfgPPO.runner):
+class Go2StudentCfgPPO(Go2TeacherDRCfgPPO):
+    class runner(Go2TeacherDRCfgPPO.runner):
         save_interval = 1000
 
-    class depth_encoder(Go2TeacherCfgPPO.depth_encoder):
+    class depth_encoder(Go2TeacherDRCfgPPO.depth_encoder):
         # DAgger action-noise injection, OFF. When > 0 it is applied to the EXECUTED
         # action only, after the clean student output is captured as the DAgger target,
         # so supervision stays clean and only the visited state distribution widens.
