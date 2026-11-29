@@ -41,6 +41,13 @@ class Go2StudentCfg(Go2TeacherDRCfg):
         # Rows 0-3 are off-distribution for DAgger (the teacher resamples into
         # [4, 9]). Demotion stays on within the band.
         min_terrain_level = 4
+
+        # Do not BUILD the four easy rows nobody samples, but keep them in the level
+        # space: terrain.py maps physical row b to curriculum level b+4, so row 4..9
+        # geometry, hurdle levels and every reward/DR gate reading terrain_levels are
+        # bit-for-bit what they were on the 10-row map. Cost saved: 4 rows x 80 cols of
+        # heightfield + trimesh (~5.9 MB of terrain VRAM per tile).
+        build_row_offset = 4
         # Student-only: count envs that already graduated (promoted past row 9 and then
         # re-sampled into [4, 9]) as the TOP row in every fleet-mean-level statistic.
         # The re-sample is an anti-forgetting device, not lost progress, so the mean must
@@ -137,9 +144,17 @@ class Go2StudentCfg(Go2TeacherDRCfg):
 
 class Go2StudentCfgPPO(Go2TeacherDRCfgPPO):
     class runner(Go2TeacherDRCfgPPO.runner):
-        save_interval = 1000
+        # The DAgger run diverged at iter 341 once (actor loss 1.2 -> 371) and the
+        # nearest checkpoint was 300. Save often enough to always keep a pre-spike
+        # state; raise this again once the loss is stable.
+        save_interval = 50
 
     class depth_encoder(Go2TeacherDRCfgPPO.depth_encoder):
+        # DAgger actor+encoder share one Adam over a 33.6k-sample full batch, one
+        # step per iteration, with no trust region. The inherited 1e-3 moved the
+        # encoder into a degenerate latent in a single bad batch; 2e-4 keeps the
+        # same objective with a smaller worst-case step.
+        learning_rate = 2.e-4
         # DAgger action-noise injection, OFF. When > 0 it is applied to the EXECUTED
         # action only, after the clean student output is captured as the DAgger target,
         # so supervision stays clean and only the visited state distribution widens.

@@ -119,6 +119,11 @@ def flyball_wall_terrain(
     # Per-env jitter (deg) on the level-lerped wall angle, so same-level tiles do
     # not share one angle. Foothold goals follow via np.interp(theta_deg).
     wall_angle_jitter_deg: float = 0.0,
+    # Explicit wall angle for this tile, replacing the difficulty lerp over
+    # wall_angle_deg_range. Used by the row->angle table (cfg.terrain
+    # flyball_wall_angle_rows_deg) when the row count no longer matches the
+    # 30..75 ladder. None = legacy lerp.
+    wall_angle_deg_override: float = None,
     runup_dist_range: tuple = (4.0, 5.5),
     runup_jitter: float = 0.5,
     front_goal_offset: float = 1.0,
@@ -365,7 +370,10 @@ def flyball_wall_terrain(
     runup_m = max(0.4, runup_m + np.random.uniform(-runup_jitter, runup_jitter) * d)
     runup_px = max(1, m2px(runup_m))
 
-    theta_deg = lerp(wall_angle_deg_range[0], wall_angle_deg_range[1], d)
+    if wall_angle_deg_override is not None:
+        theta_deg = float(wall_angle_deg_override)
+    else:
+        theta_deg = lerp(wall_angle_deg_range[0], wall_angle_deg_range[1], d)
     if wall_angle_jitter_deg > 0.0:
         theta_deg = theta_deg + float(np.random.uniform(-wall_angle_jitter_deg, wall_angle_jitter_deg))
     theta = np.deg2rad(theta_deg)

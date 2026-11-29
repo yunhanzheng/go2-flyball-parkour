@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import sys
 import torchvision
+from torch.utils.checkpoint import checkpoint
 
 class RecurrentDepthBackbone(nn.Module):
     def __init__(self, base_backbone, env_cfg) -> None:
@@ -38,7 +39,12 @@ class RecurrentDepthBackbone(nn.Module):
         self.hidden_states = None
 
     def forward(self, depth_image, proprioception):
-        depth_image = self.base_backbone(depth_image)
+        if self.training and torch.is_grad_enabled():
+            # Keep the full recurrent graph, but recompute the deterministic CNN
+            # during backward instead of retaining its activations at every step.
+            depth_image = checkpoint(self.base_backbone, depth_image, use_reentrant=False)
+        else:
+            depth_image = self.base_backbone(depth_image)
         depth_latent = self.combination_mlp(torch.cat((depth_image, proprioception), dim=-1))
         # depth_latent = self.base_backbone(depth_image)
         depth_latent, self.hidden_states = self.rnn(depth_latent[:, None, :], self.hidden_states)

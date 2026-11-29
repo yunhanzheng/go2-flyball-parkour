@@ -1029,10 +1029,33 @@ class PPO:
                 yaw_loss = (yaw_teacher_batch.detach() - yaw_student_batch).norm(p=2, dim=1).mean()
                 loss = loss + yaw_loss
 
+            # Loss-spike guard: actor and encoder share one Adam at the config lr and
+            # take ONE step per iteration over the whole ~34k-sample batch, with no
+            # trust region. A single batch far above the running mean (observed:
+            # 1.2 -> 371 over 12 iterations) moved the encoder into a degenerate
+            # latent and the policy never recovered. Skip such a step; after 5
+            # consecutive spikes accept one so the update cannot stall forever.
+            _cur = loss.item()
+            _ema = getattr(self, '_dagger_loss_ema', None)
+            if _ema is not None and _cur > 2.0 * _ema:
+                self._dagger_skip_run = getattr(self, '_dagger_skip_run', 0) + 1
+                if self._dagger_skip_run < 5:
+                    if self._dagger_skip_run == 1:
+                        print(f"[dagger] loss spike {_cur:.2f} vs ema {_ema:.2f}: "
+                              f"skipping actor/encoder update")
+                    self.depth_actor_optimizer.zero_grad(set_to_none=True)
+                    return _cur
+            self._dagger_skip_run = 0
+
             self.depth_actor_optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(self.depth_actor.parameters(), self.max_grad_norm)
+            # Clip the ENCODER as well: the optimizer owns both parameter groups, but
+            # the original clip only covered the actor, leaving encoder gradients
+            # unbounded.
+            nn.utils.clip_grad_norm_(
+                [*self.depth_actor.parameters(), *self.depth_encoder.parameters()], 0.5)
             self.depth_actor_optimizer.step()
+            self._dagger_loss_ema = _cur if _ema is None else 0.9 * _ema + 0.1 * _cur
             if yaw_loss is not None:
                 return depth_actor_loss.item(), yaw_loss.item()
             return depth_actor_loss.item()

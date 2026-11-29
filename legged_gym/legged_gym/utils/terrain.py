@@ -61,7 +61,7 @@ _HURDLE_CLEAR_MIN_H = 0.01
 # num_rows*num_cols: the per-tile heightfield writes (pure python), the Delatin
 # triangulation and PhysX' BVH construction. Measured on the 10x80 flyball map:
 # 355 s / 186 s / 168 s = 708 s. None of it depends on anything but
-# cfg.terrain and the RNG, so the result is reproducible and worth keeping on
+# cfg.terrain and the build seed below, so the result is reproducible and worth keeping on
 # disk -- the cache turns 708 s into ~15 s of I/O plus the 168 s of BVH that
 # PhysX has to redo in every process anyway.
 # ---------------------------------------------------------------------------
@@ -72,8 +72,8 @@ _CACHE_KEY_SKIP = frozenset({
     'use_cache', 'cache_dir', 'log_dir', 'save_vts', 'vts_export_cell_size',
 })
 
-# RNG state captured *after* a cold build, replayed on a hit so the rest of the
-# process sees the same random stream either way.
+# RNG state as restored after a cold build (the build runs on its own stream),
+# replayed on a hit so the rest of the process sees the same random stream.
 _CACHE_RNG_KEY = '__rng_after_build__'
 
 # Terrain geometry depends on generator code as well as cfg + RNG. Including
@@ -83,6 +83,12 @@ _CACHE_GENERATOR_FILES = (
     _FLYBALL_WALL_SRC_FILE,
     terrain_utils.__file__,
 )
+
+# Deterministic seed for the terrain build. Geometry draws hurdle heights / wall
+# jitter from the global numpy + python RNGs, so without a dedicated stream the
+# result -- and the cache key -- would depend on every earlier draw in the
+# process. EP_TERRAIN_SEED can override it for an intentional re-roll.
+_TERRAIN_BUILD_SEED = int(os.environ.get('EP_TERRAIN_SEED', '0'))
 
 class Terrain:
     def __init__(self, cfg: LeggedRobotCfg.terrain, num_robots) -> None:
@@ -157,10 +163,25 @@ class Terrain:
         self.length_per_env_pixels = int(self.env_length / cfg.horizontal_scale)
 
         self.border = int(cfg.border_size/self.cfg.horizontal_scale)
+        # Drop the lowest `build_row_offset` rows from the PHYSICAL grid while keeping
+        # every per-level buffer (env_origins, goals, flyball regions, ...) on the
+        # original 0..num_rows-1 scale: physical row b <-> curriculum level b+offset.
+        # Runtime level semantics (spawn rows, promotion/demotion, reward/DR gates)
+        # are therefore untouched; only the unused easy tiles are not built.
+        self.row_offset = max(0, min(int(getattr(cfg, 'build_row_offset', 0)),
+                                     cfg.num_rows - 1))
+        self.build_rows = cfg.num_rows - self.row_offset
         self.tot_cols = int(cfg.num_cols * self.width_per_env_pixels) + 2 * self.border
-        self.tot_rows = int(cfg.num_rows * self.length_per_env_pixels) + 2 * self.border
+        self.tot_rows = int(self.build_rows * self.length_per_env_pixels) + 2 * self.border
 
         self.height_field_raw = np.zeros((self.tot_rows , self.tot_cols), dtype=np.int16)
+        # Seed a dedicated RNG stream for the geometry build and restore the
+        # caller's stream right after it, so the heightfield is a pure function
+        # of (cfg.terrain, generator sources, _TERRAIN_BUILD_SEED).
+        _saved_np_rng = np.random.get_state()
+        _saved_py_rng = random.getstate()
+        np.random.seed(_TERRAIN_BUILD_SEED)
+        random.seed(_TERRAIN_BUILD_SEED)
         if cfg.curriculum:
             self.curiculum()
         elif cfg.selected:
@@ -173,6 +194,11 @@ class Terrain:
             # assignment keeps exposure uniform across all levels.
             self.curiculum()
         
+        # Restore the caller's RNG stream: the build's draws must not leak into
+        # policy/seeding code, and a cache hit replays this same state.
+        np.random.set_state(_saved_np_rng)
+        random.setstate(_saved_py_rng)
+
         self.heightsamples = self.height_field_raw
         if self.type=="trimesh":
             print("Converting heightmap to trimesh...")
@@ -360,10 +386,11 @@ class Terrain:
         """Pickle path for this exact terrain, or None when caching is off.
 
         The key covers every cfg.terrain field reachable through the class MRO,
-        the terrain-generator source files, and numpy's RNG state, because the
-        build draws hurdle heights/positions from the global RNG. Hashing the
-        live state means a different seed or generator can only cause a miss,
-        never a stale hit.
+        the terrain-generator source files, and _TERRAIN_BUILD_SEED. The build
+        runs on an RNG stream seeded from that constant and restores the
+        caller's stream afterwards, so unrelated config/code edits can no longer
+        change the geometry or bust the cache; changing the seed, the cfg or the
+        generator code still forces a rebuild.
         """
         if not bool(getattr(self.cfg, 'use_cache', True)):
             return None
@@ -386,9 +413,7 @@ class Terrain:
                 digest.update(os.path.basename(source_path).encode())
                 with open(source_path, 'rb') as source_file:
                     digest.update(source_file.read())
-            rng_state = np.random.get_state()
-            digest.update(np.asarray(rng_state[1], dtype=np.uint32).tobytes())
-            digest.update(str(rng_state[2]).encode())
+            digest.update(repr(('build_seed', _TERRAIN_BUILD_SEED)).encode())
             root = getattr(self.cfg, 'cache_dir', None) or os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), '..', '..', 'logs', 'terrain_cache')
             os.makedirs(root, exist_ok=True)
@@ -495,18 +520,24 @@ class Terrain:
               f"surfaces, {len(faces)} triangles) saved to {out_path}")
 
     def randomized_terrain(self):
-        for k in range(self.cfg.num_sub_terrains):
-            (i, j) = np.unravel_index(k, (self.cfg.num_rows, self.cfg.num_cols))
+        for k in range(self.build_rows * self.cfg.num_cols):
+            (b, j) = np.unravel_index(k, (self.build_rows, self.cfg.num_cols))
 
             choice = np.random.uniform(0, 1)
             print("choice: ", choice)
             difficulty = np.random.uniform(-0.2, 1.2)
             terrain = self.make_terrain(choice, difficulty)
-            self.add_terrain_to_map(terrain, i, j)
+            self.add_terrain_to_map(terrain, b, j, meta_row=b + self.row_offset)
         
     def curiculum(self, random=False, max_difficulty=False):
+        # Physical row b builds LEVEL b + row_offset; every per-level buffer below is
+        # still stored/indexed on the original 0..num_rows-1 scale. `difficulty` and
+        # `level` therefore keep their original meaning, so rows 4..9 build exactly
+        # what they built on the full 10-row map -- only the unused easy rows below
+        # the offset are dropped (and ~5.9 MB of terrain VRAM per dropped tile with them).
         for j in range(self.cfg.num_cols):
-            for i in range(self.cfg.num_rows):
+            for b in range(self.build_rows):
+                i = b + self.row_offset
                 difficulty = i / (self.cfg.num_rows - 1)
 
 
@@ -523,12 +554,12 @@ class Terrain:
                 else:
                     terrain = self.make_terrain(choice, difficulty, level=i)
 
-                self.add_terrain_to_map(terrain, i, j)
+                self.add_terrain_to_map(terrain, b, j, meta_row=i)
 
     def selected_terrain(self):
         terrain_type = self.cfg.terrain_kwargs.pop('type')
-        for k in range(self.cfg.num_sub_terrains):
-            (i, j) = np.unravel_index(k, (self.cfg.num_rows, self.cfg.num_cols))
+        for k in range(self.build_rows * self.cfg.num_cols):
+            (b, j) = np.unravel_index(k, (self.build_rows, self.cfg.num_cols))
 
             terrain = terrain_utils.SubTerrain("terrain",
                               width=self.width_per_env_pixels,
@@ -537,8 +568,8 @@ class Terrain:
                               horizontal_scale=self.horizontal_scale)
 
             eval(terrain_type)(terrain, **self.cfg.terrain_kwargs.terrain_kwargs)
-            self.add_terrain_to_map(terrain, i, j)
-    
+            self.add_terrain_to_map(terrain, b, j, meta_row=b + self.row_offset)
+
     def add_roughness(self, terrain, difficulty=1):
         max_height = (self.cfg.height[1] - self.cfg.height[0]) * difficulty + self.cfg.height[0]
         height = random.uniform(self.cfg.height[0], max_height)
@@ -885,11 +916,17 @@ class Terrain:
             self.add_roughness(terrain)
         elif choice < self.proportions[18]:
             idx = 19
+            # Row -> exact wall angle table (cfg.terrain flyball_wall_angle_rows_deg).
+            # Absent: the builder lerps 30..75 over difficulty as before.
+            _row_angles = getattr(self.cfg, 'flyball_wall_angle_rows_deg', None)
+            _angle_override = (None if _row_angles is None or level is None
+                               else float(_row_angles[int(level)]))
             flyball_wall_terrain(
                 terrain,
                 difficulty=difficulty,
                 wall_width=getattr(self.cfg, 'flyball_plate_width', 1.5),
                 plate_length=getattr(self.cfg, 'flyball_plate_length', None),
+                wall_angle_deg_override=_angle_override,
                 backing_wall_height=getattr(self.cfg, 'flyball_backing_wall_height', 2.0),
                 backing_wall_thickness=getattr(self.cfg, 'flyball_backing_wall_thickness', 0.35),
                 wall_angle_deg_range=self.cfg.flyball_wall_angle_deg_range,
@@ -1006,7 +1043,11 @@ class Terrain:
         terrain.idx = idx
         return terrain
 
-    def add_terrain_to_map(self, terrain, row, col):
+    def add_terrain_to_map(self, terrain, row, col, meta_row=None):
+        # `row` is the PHYSICAL tile row (heightfield placement and world-x offsets).
+        # `meta_row` is the curriculum level the generated tile belongs to; it indexes
+        # every per-level buffer. They differ when cfg.terrain.build_row_offset > 0.
+        mi = row if meta_row is None else meta_row
         i = row
         j = col
         start_x = self.border + i * self.length_per_env_pixels
@@ -1025,18 +1066,18 @@ class Terrain:
             env_origin_z = 0
         else:
             env_origin_z = np.max(terrain.height_field_raw[x1:x2, y1:y2])*terrain.vertical_scale
-        self.env_origins[i, j] = [env_origin_x, env_origin_y, env_origin_z]
-        self.terrain_type[i, j] = terrain.idx
+        self.env_origins[mi, j] = [env_origin_x, env_origin_y, env_origin_z]
+        self.terrain_type[mi, j] = terrain.idx
         pit_x0_local = getattr(terrain, 'flyball_pit_x0_world', 0.0)
-        self.flyball_pit_x0[i, j] = pit_x0_local + i * self.env_length
+        self.flyball_pit_x0[mi, j] = pit_x0_local + i * self.env_length
         pit_x1_local = getattr(terrain, 'flyball_pit_x1_world', 0.0)
-        self.flyball_pit_x1[i, j] = pit_x1_local + i * self.env_length
+        self.flyball_pit_x1[mi, j] = pit_x1_local + i * self.env_length
         fz_x0_local = getattr(terrain, 'flyball_forbidden_x0_world', 0.0)
-        self.flyball_forbidden_x0[i, j] = fz_x0_local + i * self.env_length
+        self.flyball_forbidden_x0[mi, j] = fz_x0_local + i * self.env_length
         fz_x1_local = getattr(terrain, 'flyball_forbidden_x1_world', 0.0)
-        self.flyball_forbidden_x1[i, j] = fz_x1_local + i * self.env_length
-        self.flyball_wall_angle_deg[i, j] = getattr(terrain, 'flyball_wall_angle_deg', 0.0)
-        self.flyball_wall_delta_z[i, j]   = getattr(terrain, 'wall_delta_z', 0.0)
+        self.flyball_forbidden_x1[mi, j] = fz_x1_local + i * self.env_length
+        self.flyball_wall_angle_deg[mi, j] = getattr(terrain, 'flyball_wall_angle_deg', 0.0)
+        self.flyball_wall_delta_z[mi, j]   = getattr(terrain, 'wall_delta_z', 0.0)
         hurdle_xr_local = getattr(terrain, 'flyball_hurdle_x_ranges_world', None)
         if hurdle_xr_local is not None:
             # -1 sentinels must stay negative so real_slot holds for rows i>0.
@@ -1047,23 +1088,23 @@ class Terrain:
             _xr[_real] += i * self.env_length
             # Writers may emit fewer slots; trailing ones keep their -1 sentinel.
             _k = min(_xr.shape[0], self.n_hurdle_slots)
-            self.flyball_hurdle_x_ranges[i, j, :_k] = _xr[:_k]
+            self.flyball_hurdle_x_ranges[mi, j, :_k] = _xr[:_k]
         for _attr in ('flyball_liftoff_region', 'flyball_wall_region', 'flyball_landing_region', 'flyball_air_region', 'flyball_landing_foot_target'):
             _r = getattr(terrain, _attr, np.zeros((2, 3), dtype=np.float32)).copy()
             _r[:, 0] += i * self.env_length
             _r[:, 1] += j * self.env_width
-            getattr(self, _attr)[i, j] = _r
+            getattr(self, _attr)[mi, j] = _r
         # Per-foot WoCoCo targets (4,3): same world-frame offset as the AABBs.
         _ft = getattr(terrain, 'flyball_foot_target', np.zeros((4, 3), dtype=np.float32)).copy()
         _ft[:, 0] += i * self.env_length
         _ft[:, 1] += j * self.env_width
-        self.flyball_foot_target[i, j] = _ft
+        self.flyball_foot_target[mi, j] = _ft
         # Per-hurdle AABBs (2 hurdles, 2 endpoints, 3 xyz), same world offset as above.
         for _attr in ('flyball_hurdle_liftoff_region', 'flyball_hurdle_air_region', 'flyball_hurdle_landing_region'):
             _r = getattr(terrain, _attr, np.zeros((2, 2, 3), dtype=np.float32)).copy()
             _r[..., 0] += i * self.env_length
             _r[..., 1] += j * self.env_width
-            getattr(self, _attr)[i, j] = _r
+            getattr(self, _attr)[mi, j] = _r
         # Offset only the slots the writer filled: an all-zero sentinel row must stay
         # zero-volume, else it becomes a degenerate box at the tile origin.
         _cr = getattr(terrain, 'flyball_hurdle_clear_region', None)
@@ -1075,19 +1116,19 @@ class Terrain:
             _cr[_real, :, 0] += i * self.env_length
             _cr[_real, :, 1] += j * self.env_width
             _k = min(_cr.shape[0], self.n_hurdle_slots)
-            self.flyball_hurdle_clear_region[i, j, :_k] = _cr[:_k]
+            self.flyball_hurdle_clear_region[mi, j, :_k] = _cr[:_k]
         tg = getattr(terrain, 'goals', np.zeros((self.num_goals, 2), dtype=np.float32))  # (N, 2) or (N, 3) in local metres
-        self.goals[i, j, :, :2] = tg[:, :2] + [i * self.env_length, j * self.env_width]
+        self.goals[mi, j, :, :2] = tg[:, :2] + [i * self.env_length, j * self.env_width]
         # An explicit z (col 2) is used directly; otherwise sample the height field.
         has_explicit_z = tg.shape[1] == 3 and np.any(tg[:, 2] != 0.0)
         for g in range(tg.shape[0]):
             if has_explicit_z and tg[g, 2] != 0.0:
-                self.goals[i, j, g, 2] = tg[g, 2]
+                self.goals[mi, j, g, 2] = tg[g, 2]
             else:
-                world_x, world_y = self.goals[i, j, g, 0], self.goals[i, j, g, 1]
+                world_x, world_y = self.goals[mi, j, g, 0], self.goals[mi, j, g, 1]
                 px = int(np.clip((world_x + self.cfg.border_size) / self.cfg.horizontal_scale, 0, self.height_field_raw.shape[0] - 1))
                 py = int(np.clip((world_y + self.cfg.border_size) / self.cfg.horizontal_scale, 0, self.height_field_raw.shape[1] - 1))
-                self.goals[i, j, g, 2] = self.height_field_raw[px, py] * self.cfg.vertical_scale
+                self.goals[mi, j, g, 2] = self.height_field_raw[px, py] * self.cfg.vertical_scale
 
 def gap_terrain(terrain, gap_size, platform_size=1.):
     gap_size = int(gap_size / terrain.horizontal_scale)
